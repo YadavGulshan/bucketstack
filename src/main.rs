@@ -19,7 +19,7 @@ use aws_sdk_s3::Client as S3Client;
 use aws_config::BehaviorVersion;
 use walkdir::WalkDir;
 use futures::stream::{self, StreamExt};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::fs;
 use rusqlite::{Connection, params};
 use chrono::Utc;
@@ -28,6 +28,37 @@ use once_cell::sync::Lazy;
 use std::time::Instant;
 
 mod security;
+
+fn safe_object_path(key: &str) -> Result<PathBuf, String> {
+    if key.is_empty() || key.contains('\\') {
+        return Err(format!("Unsafe object path: {key:?}"));
+    }
+    let path = Path::new(key);
+    if path.is_absolute() || path.components().any(|part| matches!(part, Component::ParentDir | Component::RootDir | Component::Prefix(_))) {
+        return Err(format!("Unsafe object path: {key:?}"));
+    }
+    let normalized: PathBuf = path.components().filter_map(|part| match part {
+        Component::Normal(value) => Some(value),
+        _ => None,
+    }).collect();
+    if normalized.as_os_str().is_empty() {
+        return Err(format!("Unsafe object path: {key:?}"));
+    }
+    Ok(normalized)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::safe_object_path;
+
+    #[test]
+    fn rejects_escaping_object_paths() {
+        for key in ["../secret", "a/../../secret", "/etc/passwd", r"..\secret", "", "."] {
+            assert!(safe_object_path(key).is_err(), "accepted {key:?}");
+        }
+        assert!(safe_object_path("reports/2026/summary.csv").is_ok());
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct S3TestRequest {
@@ -1979,13 +2010,15 @@ async fn compress_objects(
         "archive.zip"
     };
 
-    let temp_dir = std::env::temp_dir().join("bucketstack_compress");
-    let _ = std::fs::create_dir_all(&temp_dir);
+    let temp_dir = tempfile::Builder::new()
+        .prefix("bucketstack-compress-")
+        .tempdir()
+        .map_err(|e| format!("Failed to create temporary directory: {}", e))?;
 
     // Download objects to temp directory
     for key in &keys {
         let file_name = key.split('/').last().unwrap_or("file");
-        let local_path = temp_dir.join(file_name);
+        let local_path = temp_dir.path().join(file_name);
 
         let obj = client
             .get_object()
@@ -2005,18 +2038,18 @@ async fn compress_objects(
     }
 
     // Create archive
-    let archive_path = temp_dir.join(archive_name);
+    let archive_path = temp_dir.path().join(archive_name);
 
     if format == "tar.gz" {
         // Create tar.gz using system command
         let output = std::process::Command::new("tar")
-            .args(&["-czf", archive_name, "-C", temp_dir.to_str().unwrap()])
+            .args(&["-czf", archive_name, "-C", temp_dir.path().to_str().unwrap(), "--"])
             .args(
                 keys.iter()
                     .map(|k| k.split('/').last().unwrap_or("file"))
                     .collect::<Vec<_>>()
             )
-            .current_dir(&temp_dir)
+            .current_dir(temp_dir.path())
             .output()
             .map_err(|e| format!("Failed to create tar.gz: {}", e))?;
 
@@ -2032,7 +2065,7 @@ async fn compress_objects(
 
         for key in &keys {
             let file_name = key.split('/').last().unwrap_or("file");
-            let local_path = temp_dir.join(file_name);
+            let local_path = temp_dir.path().join(file_name);
 
             let file_data = std::fs::read(&local_path)
                 .map_err(|e| format!("Failed to read file {}: {}", file_name, e))?;
@@ -2069,7 +2102,7 @@ async fn compress_objects(
     let _ = std::fs::remove_file(&archive_path);
     for key in &keys {
         let file_name = key.split('/').last().unwrap_or("file");
-        let _ = std::fs::remove_file(temp_dir.join(file_name));
+        let _ = std::fs::remove_file(temp_dir.path().join(file_name));
     }
 
     Ok(true)
@@ -2443,6 +2476,7 @@ async fn sync_folder(
                         
                         if let Some(rel) = key.strip_prefix(&prefix) {
                             let rel_str = rel.to_string();
+                            let relative_path = safe_object_path(&rel_str)?;
                             let size = obj.size.unwrap_or(0);
                             
                             let needs_download = match local_map.get(&rel_str) {
@@ -2454,7 +2488,7 @@ async fn sync_folder(
                                 let client = client.clone();
                                 let bucket = bucket.clone();
                                 let key_str = key.to_string();
-                                let dest_path = Path::new(&local_path).join(rel_str);
+                                let dest_path = Path::new(&local_path).join(relative_path);
                                 
                                 tasks.push(async move {
                                     // Ensure parent dir exists

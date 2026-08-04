@@ -363,7 +363,8 @@ export const s3Service = {
   },
 
   testConnection: async (account: Partial<S3Account>): Promise<{ success: boolean; accessMode: 'read-only' | 'read-write'; message: string }> => {
-    if (!account.endpoint || !account.accessKeyId || !account.secretAccessKey || !account.region || !account.bucketName) {
+    const requiresCustomEndpoint = account.provider !== 'aws';
+    if ((requiresCustomEndpoint && !account.endpoint) || !account.accessKeyId || !account.secretAccessKey || !account.region || !account.bucketName) {
       throw new Error("Missing required credentials or bucket name");
     }
 

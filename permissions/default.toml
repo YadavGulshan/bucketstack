@@ -38,7 +38,6 @@ commands.allow = [
     "compress_objects",
     "copy_object",
     "head_object",
-    "sync_folder",
     "upload_paths",
     "download_file_to_path",
     "reset_application"

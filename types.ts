@@ -11,6 +11,13 @@ export interface S3AccountMetadata {
   accessMode?: 'read-only' | 'read-write';
   enableTrash?: boolean;
   enableActivityLog?: boolean;
+  awsProfile?: string;
+}
+
+export interface AwsProfileBuckets {
+  profile: string;
+  region: string;
+  buckets: string[];
 }
 
 // Full account with credentials (used internally, credentials stored securely)

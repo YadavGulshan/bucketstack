@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { Plus, Trash2, Edit2, Cloud, Server, Database, Box, Eye, Globe, MoreVertical, RefreshCw, History, Shield, CheckCircle2, Pin, BarChart3, Star, XCircle, Settings, Info, Download } from 'lucide-react';
+import { Plus, Trash2, Edit2, Cloud, Server, Database, Box, Eye, Globe, MoreVertical, RefreshCw, History, Shield, CheckCircle2, Pin, BarChart3, Star, XCircle, Settings, Info, Download, UserRound } from 'lucide-react';
 import { getVersion } from '@tauri-apps/api/app';
 import { useTheme } from './ThemeProvider';
 import { ThemeToggle } from './ThemeToggle';
@@ -32,6 +32,10 @@ interface SidebarProps {
   isInstallingUpdate?: boolean;
   onInstallUpdate?: () => void;
   bucketErrors?: Record<string, boolean>;
+  awsProfiles?: string[];
+  activeAwsProfile?: string;
+  isLoadingAwsProfile?: boolean;
+  onSelectAwsProfile?: (profile: string) => void;
 }
 
 const AccountIcon: React.FC<{ account: S3Account, className?: string }> = ({ account, className }) => {
@@ -86,6 +90,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isInstallingUpdate = false,
   onInstallUpdate,
   bucketErrors = {},
+  awsProfiles = [],
+  activeAwsProfile = '',
+  isLoadingAwsProfile = false,
+  onSelectAwsProfile,
 }) => {
   const { theme } = useTheme();
   const [accountContextMenu, setAccountContextMenu] = useState<{ x: number, y: number, accountId: string } | null>(null);
@@ -371,8 +379,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       )}
 
+      {/* AWS profile switcher */}
+      <div className="px-3 pb-2 mt-auto">
+        <label htmlFor="aws-profile" className="px-1 mb-1.5 flex items-center gap-1.5 text-[10px] font-bold text-[var(--text-tertiary)] uppercase tracking-wider">
+          <UserRound size={11} /> AWS Profile
+        </label>
+        <select
+          id="aws-profile"
+          value={activeAwsProfile}
+          disabled={isLoadingAwsProfile}
+          onChange={(event) => onSelectAwsProfile?.(event.target.value)}
+          className="w-full px-2.5 py-2 rounded-lg text-xs bg-[var(--bg-primary)] text-[var(--text-primary)] border border-[var(--border-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-blue)] disabled:opacity-60"
+          title={awsProfiles.length ? 'Switch AWS profile' : 'No profiles found in ~/.aws'}
+        >
+          <option value="">{isLoadingAwsProfile ? 'Loading buckets…' : 'Local connections'}</option>
+          {awsProfiles.map(profile => <option key={profile} value={profile}>{profile}</option>)}
+        </select>
+      </div>
+
       {/* Settings Bar */}
-      <div className="p-3 border-t border-[var(--border-primary)] bg-[var(--bg-secondary)] mt-auto" ref={settingsRef}>
+      <div className="p-3 border-t border-[var(--border-primary)] bg-[var(--bg-secondary)]" ref={settingsRef}>
         <div className="flex items-center gap-2 relative">
 
           {/* Upwards Dropdown */}

@@ -463,35 +463,84 @@ fn log_activity_entry(
 
 // ==================== End Activity Logger Module ====================
 
-// Helper to create S3 client
+// Helper to create an S3 client. AWS profile-backed accounts use the SDK's full
+// provider chain, including cached SSO credentials and session tokens.
 async fn create_s3_client(
     endpoint: &str,
     region: &str,
     access_key_id: &str,
     secret_access_key: &str,
-) -> S3Client {
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.trim().to_string(),
-        secret_access_key.trim().to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
+) -> Result<S3Client, String> {
+    let mut loader = aws_config::defaults(BehaviorVersion::latest());
 
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region.to_string()))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config_builder = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config_builder = s3_config_builder.endpoint_url(endpoint);
-        s3_config_builder = s3_config_builder.force_path_style(true);
+    if let Some(profile) = access_key_id.strip_prefix("aws-profile:") {
+        loader = loader.profile_name(profile);
+    } else {
+        let credentials = aws_sdk_s3::config::Credentials::new(
+            access_key_id.trim().to_string(),
+            secret_access_key.trim().to_string(),
+            None,
+            None,
+            "BucketStack",
+        );
+        loader = loader
+            .region(aws_config::Region::new(region.to_string()))
+            .credentials_provider(credentials);
     }
 
-    S3Client::from_conf(s3_config_builder.build())
+    let config = loader.load().await;
+    let mut builder = aws_sdk_s3::config::Builder::from(&config);
+    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
+        builder = builder.endpoint_url(endpoint).force_path_style(true);
+    }
+    Ok(S3Client::from_conf(builder.build()))
+}
+
+#[derive(Debug, Serialize)]
+struct AwsProfileBuckets {
+    profile: String,
+    region: String,
+    buckets: Vec<String>,
+}
+
+fn profiles_from_file(path: &Path, config_file: bool) -> Vec<String> {
+    let Ok(contents) = fs::read_to_string(path) else { return Vec::new() };
+    contents.lines().filter_map(|line| {
+        let section = line.trim().strip_prefix('[')?.strip_suffix(']')?.trim();
+        let name = if config_file { section.strip_prefix("profile ").unwrap_or(section) } else { section };
+        (!name.is_empty() && !name.starts_with("sso-session ")).then(|| name.to_string())
+    }).collect()
+}
+
+#[command]
+fn list_aws_profiles() -> Result<Vec<String>, String> {
+    let home = dirs::home_dir().ok_or_else(|| "Could not locate your home directory".to_string())?;
+    let aws_dir = home.join(".aws");
+    let mut profiles = profiles_from_file(&aws_dir.join("config"), true);
+    profiles.extend(profiles_from_file(&aws_dir.join("credentials"), false));
+    profiles.sort();
+    profiles.dedup();
+    Ok(profiles)
+}
+
+#[command]
+async fn list_aws_profile_buckets(profile: String) -> Result<AwsProfileBuckets, String> {
+    let config = aws_config::defaults(BehaviorVersion::latest())
+        .profile_name(&profile)
+        .load()
+        .await;
+    let region = config.region().map(|value| value.as_ref().to_string()).unwrap_or_else(|| "us-east-1".to_string());
+    let client = S3Client::new(&config);
+    let output = client.list_buckets().send().await.map_err(|error| {
+        let detail = error.to_string();
+        if detail.to_lowercase().contains("credentials") || detail.to_lowercase().contains("token") {
+            format!("AWS profile '{profile}' is not authenticated. Run `aws sso login --profile {profile}` in your terminal, then try again.")
+        } else {
+            format!("Could not load buckets for AWS profile '{profile}': {detail}. If this is an SSO profile, run `aws sso login --profile {profile}` in your terminal.")
+        }
+    })?;
+    let buckets = output.buckets().iter().filter_map(|bucket| bucket.name().map(str::to_owned)).collect();
+    Ok(AwsProfileBuckets { profile, region, buckets })
 }
 
 // Test S3 connection from Rust backend (bypasses CORS)
@@ -503,35 +552,7 @@ async fn test_s3_connection(
     secret_access_key: String,
     test_bucket: String,
 ) -> Result<S3TestResponse, String> {
-    // Trim credentials to remove whitespace
-    let access_key_id = access_key_id.trim();
-    let secret_access_key = secret_access_key.trim();
-    
-    // Create AWS config with provided credentials
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region.clone()))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    // Create S3 client with custom endpoint if provided
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint.clone());
-        // For custom endpoints like R2, enable path-style addressing
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, &access_key_id, &secret_access_key).await?;
 
     // Try to list objects in the test bucket
     let _result = client
@@ -560,29 +581,7 @@ async fn list_objects(
 ) -> Result<ListObjectsResponse, String> {
     // Trim credentials to remove whitespace
     let access_key_id = access_key_id.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region.clone()))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint.clone());
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
 
     let result = client
         .list_objects_v2()
@@ -653,26 +652,7 @@ async fn list_objects_recursive(
     max_keys: Option<i32>,
 ) -> Result<ListObjectsResponse, String> {
     let access_key_id = access_key_id.trim();
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint.clone()).force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
 
     let mut req = client
         .list_objects_v2()
@@ -769,29 +749,7 @@ async fn list_buckets(
 ) -> Result<Vec<String>, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
     
     let result = client
         .list_buckets()
@@ -823,29 +781,7 @@ async fn get_signed_url(
     
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
     
     let duration = if expires_in > 0 { expires_in } else { 3600 };
 
@@ -875,29 +811,7 @@ async fn delete_object(
 ) -> Result<bool, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
     
     client
         .delete_object()
@@ -920,29 +834,7 @@ async fn create_bucket(
 ) -> Result<bool, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
     
     client
         .create_bucket()
@@ -964,29 +856,7 @@ async fn delete_bucket(
 ) -> Result<bool, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
     
     client
         .delete_bucket()
@@ -1017,29 +887,7 @@ async fn create_folder(
     } else {
         format!("{}/", folder_path)
     };
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
     
     // Upload zero-byte object to create folder marker
     client
@@ -1067,29 +915,7 @@ async fn rename_object(
 ) -> Result<bool, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
     
     // Copy object to new key
     let copy_source = format!("{}/{}", bucket, old_key);
@@ -1128,29 +954,7 @@ async fn upload_file(
 ) -> Result<bool, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
     
     let final_content_type = if content_type.is_empty() || content_type == "application/octet-stream" {
         mime_guess::from_path(&key).first_or_octet_stream().to_string()
@@ -1186,29 +990,7 @@ async fn get_file_content(
 
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
     
     let result = client
         .get_object()
@@ -1241,29 +1023,7 @@ async fn search_objects(
 ) -> Result<Vec<S3Object>, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
 
     // Basic recursive search (not efficient for huge buckets, but okay for desktop app MVP)
     // We list all objects and filter by name. 
@@ -1330,28 +1090,7 @@ async fn calculate_folder_size(
 ) -> Result<HashMap<String, i64>, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
 
     // Recursively list all objects under the prefix
     let mut continuation_token: Option<String> = None;
@@ -1416,27 +1155,7 @@ async fn create_multipart_upload(
 ) -> Result<String, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
 
     let final_content_type = if content_type.is_empty() || content_type == "application/octet-stream" {
         mime_guess::from_path(&key).first_or_octet_stream().to_string()
@@ -1470,27 +1189,7 @@ async fn upload_part(
 ) -> Result<String, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
 
     let result = client
         .upload_part()
@@ -1527,27 +1226,7 @@ async fn complete_multipart_upload(
 
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
 
     let mut completed_parts = Vec::new();
     for part in parts {
@@ -1588,27 +1267,7 @@ async fn abort_multipart_upload(
 ) -> Result<bool, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
 
     client
         .abort_multipart_upload()
@@ -1638,29 +1297,7 @@ async fn copy_object_file(
 ) -> Result<bool, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint.clone());
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
 
     // Get file size for progress reporting
     let size = client
@@ -1720,29 +1357,7 @@ async fn copy_objects_folder(
 ) -> Result<bool, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint.clone());
-        s3_config = s3_config.force_path_style(true);
-    }
-
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
 
     // First pass: count total bytes for accurate progress
     let mut total_bytes: u64 = 0;
@@ -1986,22 +1601,7 @@ async fn compress_objects(
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
 
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let s3_config = aws_sdk_s3::config::Builder::from(&config).build();
-    let client = S3Client::from_conf(s3_config);
+    let client = create_s3_client("", &region, access_key_id, secret_access_key).await?;
 
     // Determine archive name and create temp directory
     let archive_name = if format == "tar.gz" {
@@ -2124,26 +1724,7 @@ async fn copy_object(
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
     
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, secret_access_key).await?;
 
     // Source must be URL encoded if it contains special characters, but AWS SDK usually handles this if we pass raw key?
     // The copy_source parameter expects "bucket/key". Key should be URI encoded.
@@ -2186,27 +1767,7 @@ async fn head_object(
 ) -> Result<HashMap<String, String>, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint);
-        s3_config = s3_config.force_path_style(true);
-    }
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
 
     let result = client
         .head_object()
@@ -2253,27 +1814,7 @@ async fn sync_folder(
 ) -> Result<SyncStats, String> {
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
-    
-    let credentials = aws_sdk_s3::config::Credentials::new(
-        access_key_id.to_string(),
-        secret_access_key.to_string(),
-        None,
-        None,
-        "BucketStack",
-    );
-
-    let config = aws_config::defaults(BehaviorVersion::latest())
-        .region(aws_config::Region::new(region.clone()))
-        .credentials_provider(credentials)
-        .load()
-        .await;
-
-    let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-    if !endpoint.is_empty() && endpoint != "https://s3.amazonaws.com" {
-        s3_config = s3_config.endpoint_url(endpoint.clone());
-        s3_config = s3_config.force_path_style(true);
-    }
-    let client = S3Client::from_conf(s3_config.build());
+    let client = create_s3_client(&endpoint, &region, access_key_id, &secret_access_key).await?;
 
     // Normalize S3 Prefix (ensure ends with / if not empty)
     let prefix = if remote_path.is_empty() || remote_path == "/" { 
@@ -2560,7 +2101,7 @@ async fn upload_paths(
     paths: Vec<String>,
     enable_activity_log: bool,
 ) -> Result<(), String> {
-    let client = create_s3_client(&endpoint, &region, &access_key_id, &secret_access_key).await;
+    let client = create_s3_client(&endpoint, &region, &access_key_id, &secret_access_key).await?;
 
     for path_str in paths {
         let path = Path::new(&path_str);
@@ -2706,7 +2247,7 @@ async fn download_file_to_path(
     key: String,
     path: String,
 ) -> Result<(), String> {
-    let client = create_s3_client(&endpoint, &region, &access_key_id, &secret_access_key).await;
+    let client = create_s3_client(&endpoint, &region, &access_key_id, &secret_access_key).await?;
     
     let output = client.get_object()
         .bucket(&bucket)
@@ -2783,7 +2324,7 @@ async fn delete_trash_folder(
     let access_key_id = access_key_id.trim();
     let secret_access_key = secret_access_key.trim();
 
-    let client = create_s3_client(&endpoint, &region, &access_key_id, &secret_access_key).await;
+    let client = create_s3_client(&endpoint, &region, &access_key_id, &secret_access_key).await?;
 
     // List all objects with .trash/ prefix
     let mut continuation_token: Option<String> = None;
@@ -2853,6 +2394,8 @@ fn main() {
             test_s3_connection,
             list_objects,
             list_buckets,
+            list_aws_profiles,
+            list_aws_profile_buckets,
             list_objects_recursive,
             get_signed_url,
             delete_object,

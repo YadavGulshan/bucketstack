@@ -512,15 +512,98 @@ fn profiles_from_file(path: &Path, config_file: bool) -> Vec<String> {
     }).collect()
 }
 
+fn aws_profile_file(env_var: &str, filename: &str) -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os(env_var) {
+        return Ok(path.into());
+    }
+    let home =
+        dirs::home_dir().ok_or_else(|| "Could not locate your home directory".to_string())?;
+    Ok(home.join(".aws").join(filename))
+}
+
 #[command]
 fn list_aws_profiles() -> Result<Vec<String>, String> {
-    let home = dirs::home_dir().ok_or_else(|| "Could not locate your home directory".to_string())?;
-    let aws_dir = home.join(".aws");
-    let mut profiles = profiles_from_file(&aws_dir.join("config"), true);
-    profiles.extend(profiles_from_file(&aws_dir.join("credentials"), false));
+    let mut profiles = profiles_from_file(&aws_profile_file("AWS_CONFIG_FILE", "config")?, true);
+    profiles.extend(profiles_from_file(
+        &aws_profile_file("AWS_SHARED_CREDENTIALS_FILE", "credentials")?,
+        false,
+    ));
     profiles.sort();
     profiles.dedup();
     Ok(profiles)
+}
+
+#[cfg(test)]
+mod aws_profile_tests {
+    use super::list_aws_profiles;
+    use std::fs;
+    use std::process::Command;
+
+    #[test]
+    #[ignore = "requires the local AWS CLI and profile files"]
+    fn local_profiles_match_aws_cli() {
+        let output = Command::new("aws")
+            .args(["configure", "list-profiles"])
+            .output()
+            .expect("AWS CLI must be installed for this local-only test");
+        assert!(
+            output.status.success(),
+            "AWS CLI could not list local profiles"
+        );
+
+        let mut expected: Vec<_> = String::from_utf8(output.stdout)
+            .expect("AWS CLI profile names must be UTF-8")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        expected.sort();
+        expected.dedup();
+
+        let actual = list_aws_profiles().expect("BucketStack could not list local profiles");
+        assert!(
+            actual == expected,
+            "BucketStack detected a different profile set: expected {} profiles, got {}",
+            expected.len(),
+            actual.len()
+        );
+    }
+
+    #[test]
+    fn profiles_from_environment_match_ci_fixture() {
+        let temp = tempfile::tempdir().expect("temporary AWS directory must be created");
+        let config = temp.path().join("config");
+        let credentials = temp.path().join("credentials");
+        fs::write(
+            &config,
+            "[default]\nregion = us-east-1\n[profile ci-config]\nregion = us-west-2\n[profile ci-sso]\nsso_session = ci\n[sso-session ci]\nsso_start_url = https://example.invalid/start\n",
+        ).expect("temporary AWS config must be written");
+        fs::write(&credentials, "[default]\n[ci-credentials]\n")
+            .expect("temporary AWS credentials must be written");
+
+        let old_config = std::env::var_os("AWS_CONFIG_FILE");
+        let old_credentials = std::env::var_os("AWS_SHARED_CREDENTIALS_FILE");
+        std::env::set_var("AWS_CONFIG_FILE", &config);
+        std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", &credentials);
+
+        let actual = list_aws_profiles().expect("BucketStack could not list fixture profiles");
+
+        match old_config {
+            Some(value) => std::env::set_var("AWS_CONFIG_FILE", value),
+            None => std::env::remove_var("AWS_CONFIG_FILE"),
+        }
+        match old_credentials {
+            Some(value) => std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", value),
+            None => std::env::remove_var("AWS_SHARED_CREDENTIALS_FILE"),
+        }
+
+        let expected = ["ci-config", "ci-credentials", "ci-sso", "default"];
+        assert!(
+            actual == expected,
+            "BucketStack detected a different CI fixture set: expected {} profiles, got {}",
+            expected.len(),
+            actual.len()
+        );
+    }
 }
 
 #[command]
@@ -2371,6 +2454,11 @@ async fn delete_trash_folder(
 }
 
 fn main() {
+    #[cfg(unix)]
+    if let Err(error) = temp_log::init() {
+        eprintln!("Failed to initialize temporary Rust logging: {error}");
+    }
+
     // Initialize security manager
     security::init_security_manager();
 

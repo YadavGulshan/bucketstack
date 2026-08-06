@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { Plus, Trash2, Edit2, Cloud, Server, Database, Box, Eye, Globe, MoreVertical, RefreshCw, History, Shield, CheckCircle2, Pin, BarChart3, Star, XCircle, Settings, Info, Download, UserRound } from 'lucide-react';
+import { Plus, Trash2, Edit2, Cloud, Server, Database, Box, Eye, Globe, MoreVertical, RefreshCw, History, Shield, CheckCircle2, Pin, BarChart3, Star, XCircle, Settings, Info, Download, UserRound, ChevronDown } from 'lucide-react';
 import { getVersion } from '@tauri-apps/api/app';
 import { useTheme } from './ThemeProvider';
 import { ThemeToggle } from './ThemeToggle';
@@ -381,20 +381,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* AWS profile switcher */}
       <div className="px-3 pb-2 mt-auto">
-        <label htmlFor="aws-profile" className="px-1 mb-1.5 flex items-center gap-1.5 text-[10px] font-bold text-[var(--text-tertiary)] uppercase tracking-wider">
+        <label htmlFor="aws-profile" className="px-1 mb-1 flex items-center gap-1.5 text-[10px] font-semibold text-[var(--text-tertiary)] uppercase tracking-wider">
           <UserRound size={11} /> AWS Profile
         </label>
-        <select
-          id="aws-profile"
-          value={activeAwsProfile}
-          disabled={isLoadingAwsProfile}
-          onChange={(event) => onSelectAwsProfile?.(event.target.value)}
-          className="w-full px-2.5 py-2 rounded-lg text-xs bg-[var(--bg-primary)] text-[var(--text-primary)] border border-[var(--border-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-blue)] disabled:opacity-60"
-          title={awsProfiles.length ? 'Switch AWS profile' : 'No profiles found in ~/.aws'}
-        >
-          <option value="">{isLoadingAwsProfile ? 'Loading buckets…' : 'Local connections'}</option>
-          {awsProfiles.map(profile => <option key={profile} value={profile}>{profile}</option>)}
-        </select>
+        <div className="relative">
+          <select
+            id="aws-profile"
+            value={activeAwsProfile}
+            disabled={isLoadingAwsProfile}
+            onChange={(event) => onSelectAwsProfile?.(event.target.value)}
+            className="peer w-full appearance-none rounded-lg border border-[var(--input-border)] bg-[var(--input-bg)] px-3 py-1.5 pr-8 text-xs text-[var(--text-primary)] outline-none transition-colors focus:border-[var(--accent-blue)] focus:ring-2 focus:ring-[var(--input-focus-ring)] disabled:cursor-not-allowed disabled:opacity-60"
+            title={awsProfiles.length ? 'Switch AWS profile' : 'No profiles found in ~/.aws'}
+          >
+            <option value="">{isLoadingAwsProfile ? 'Loading buckets…' : 'Local connections'}</option>
+            {awsProfiles.map(profile => <option key={profile} value={profile}>{profile}</option>)}
+          </select>
+          <ChevronDown aria-hidden="true" size={14} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] peer-disabled:opacity-60" />
+        </div>
       </div>
 
       {/* Settings Bar */}

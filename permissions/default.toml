@@ -18,6 +18,8 @@ commands.allow = [
     "get_secure_item",
     "delete_secure_item",
     "list_buckets",
+    "list_aws_profiles",
+    "list_aws_profile_buckets",
     "get_signed_url",
     "delete_object",
     "create_bucket",

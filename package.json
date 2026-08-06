@@ -31,6 +31,7 @@
     "jszip": "^3.10.1",
     "lucide-react": "^0.562.0",
     "mime-types": "^3.0.2",
+    "monaco-editor": "0.56.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "recharts": "^3.10.1"

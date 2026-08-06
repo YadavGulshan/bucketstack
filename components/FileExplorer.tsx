@@ -24,6 +24,7 @@ interface FileExplorerProps {
   activeAccount: S3Account | null;
   clipboard: { hasItems: boolean; isCut: boolean; itemKeys: string[] } | null;
   onNavigate: (prefix: string) => void;
+  onNavigateAddress: (address: string) => boolean;
   onNavigateUp: () => void;
   onToggleView: (mode: ViewMode) => void;
   onUpload: (items: { file: File, path?: string }[] | FileList) => void;
@@ -68,6 +69,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   activeAccount,
   clipboard,
   onNavigate,
+  onNavigateAddress,
   onNavigateUp,
   onToggleView,
   onUpload,
@@ -103,6 +105,12 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   const [sortField, setSortField] = useState<SortField>('name');
   const [sortOrder, setSortOrder] = useState<SortOrder>('asc');
   const [filters, setFilters] = useState<FilterOptions>({ search: '', fileType: 'all' });
+  const currentAddress = currentBucket ? `s3://${currentBucket}/${currentPrefix}` : '';
+  const [address, setAddress] = useState(currentAddress);
+
+  useEffect(() => {
+    setAddress(currentAddress);
+  }, [currentAddress]);
 
   // Selection State
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
@@ -467,29 +475,29 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                 </button>
               </div>
 
-              <div className="flex items-center text-sm text-[var(--text-secondary)] bg-[var(--bg-tertiary)] px-3 py-1.5 rounded-lg border border-[var(--border-secondary)] flex-1 shadow-sm overflow-hidden min-w-0">
-                {activeAccount?.endpoint ? (
-                  <span className="text-[var(--text-tertiary)] mr-1 font-medium select-none truncate shrink-0 hidden sm:inline">
-                    {activeAccount.endpoint.replace(/^(https?:\/\/)/, '')}/
-                  </span>
-                ) : (
-                  <span className="text-[var(--text-tertiary)] mr-1 font-medium select-none shrink-0 hidden sm:inline">s3://</span>
-                )}
-                <span className="text-[var(--text-primary)] font-semibold shrink-0">{currentBucket}</span>
-                <span className="mx-1 text-[var(--text-tertiary)] shrink-0">/</span>
-                <div className="flex-1 overflow-hidden text-ellipsis whitespace-nowrap min-w-0">
-                  {(currentPrefix || '').split('/').filter(Boolean).map((part, i, arr) => (
-                    <React.Fragment key={i}>
-                      <span
-                        className="hover:text-[var(--accent-blue)] hover:underline cursor-pointer transition-colors"
-                        onClick={() => onNavigate(arr.slice(0, i + 1).join('/') + '/')}
-                      >
-                        {part}
-                      </span>
-                      <span className="mx-1 text-[var(--text-tertiary)]">/</span>
-                    </React.Fragment>
-                  ))}
-                </div>
+              <div className="flex items-center gap-2 flex-1 min-w-0">
+                <label htmlFor="s3-address" className="shrink-0 text-xs font-medium text-[var(--text-tertiary)]">
+                  S3 URI
+                </label>
+                <input
+                  id="s3-address"
+                  type="text"
+                  value={address}
+                  onChange={(event) => setAddress(event.target.value)}
+                  onFocus={(event) => event.currentTarget.select()}
+                  onBlur={() => setAddress(currentAddress)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && onNavigateAddress(address)) event.currentTarget.blur();
+                    if (event.key === 'Escape') {
+                      setAddress(currentAddress);
+                      event.currentTarget.blur();
+                    }
+                  }}
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  className="w-full min-w-0 rounded-lg border border-[var(--input-border)] bg-[var(--input-bg)] px-3 py-1.5 text-sm font-mono text-[var(--text-primary)] outline-none transition-colors focus:border-[var(--accent-blue)] focus:ring-2 focus:ring-[var(--input-focus-ring)]"
+                />
               </div>
             </div>
 

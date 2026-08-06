@@ -11,6 +11,7 @@ import { AccountModal } from './components/AccountModal';
 import { FileEditorModal } from './components/FileEditorModal';
 import { ThemeProvider } from './components/ThemeProvider';
 import { s3Service } from './services/s3Service';
+import { resolveS3Address } from './services/s3Address';
 import { versionService } from './services/versionService';
 import { UploadConflictModal } from './components/UploadConflictModal';
 import { activityService } from './services/activityService';
@@ -696,6 +697,26 @@ const App: React.FC = () => {
     setCurrentPrefix(path);
     setShowSync(false); // Switch to browser if navigating
     setShowActivity(false);
+  };
+
+  const handleNavigateAddress = (address: string) => {
+    const result = resolveS3Address<S3Account>(address, accounts);
+    if (result.ok === false) {
+      showToast(
+        result.reason === 'invalid-uri'
+          ? 'Enter an S3 URI such as s3://bucket/folder/'
+          : 'No saved connection matches that bucket.',
+        'error',
+      );
+      return false;
+    }
+
+    setActiveAccount(result.account);
+    setCurrentPrefix(result.prefix);
+    setShowSync(false);
+    setShowActivity(false);
+    setShowAnalytics(false);
+    return true;
   };
 
   const handleNavigateUp = () => {
@@ -1940,6 +1961,7 @@ const App: React.FC = () => {
               activeAccount={activeAccount}
               clipboard={clipboard ? { hasItems: clipboard.objects.length > 0, isCut: clipboard.mode === 'move', itemKeys: clipboard.objects.map(o => o.key) } : null}
               onNavigate={setCurrentPrefix}
+              onNavigateAddress={handleNavigateAddress}
               onNavigateUp={handleNavigateUp}
               onToggleView={setViewMode}
               onUpload={handleUpload}

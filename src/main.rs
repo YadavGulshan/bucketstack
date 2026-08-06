@@ -28,6 +28,8 @@ use once_cell::sync::Lazy;
 use std::time::Instant;
 
 mod security;
+#[cfg(unix)]
+mod temp_log;
 
 fn safe_object_path(key: &str) -> Result<PathBuf, String> {
     if key.is_empty() || key.contains('\\') {

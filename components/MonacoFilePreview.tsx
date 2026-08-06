@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import Editor from '@monaco-editor/react';
 import { Eye, Code, Copy, Check } from 'lucide-react';
+import { formatPreviewContent } from './filePreviewContent';
 
 interface MonacoFilePreviewProps {
     content: string;
@@ -75,6 +76,7 @@ export const MonacoFilePreview: React.FC<MonacoFilePreviewProps> = ({
 
     const language = getLanguage(fileName);
     const isSVG = fileType === 'image' && fileName.toLowerCase().endsWith('.svg');
+    const displayContent = formatPreviewContent(content, fileName, fileType);
 
     // For SVG files, show preview/code toggle
     const showToggle = isSVG;
@@ -144,7 +146,7 @@ export const MonacoFilePreview: React.FC<MonacoFilePreviewProps> = ({
                     <Editor
                         height="100%"
                         language={language}
-                        value={content}
+                        value={displayContent}
                         theme={theme === 'dark' ? 'vs-dark' : 'vs-light'}
                         options={{
                             readOnly: true,

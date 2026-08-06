@@ -26,6 +26,11 @@ export const ErrorBoundary: React.FC<ErrorBoundaryProps> = ({ children }) => {
     };
 
     const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
+      if (event.reason instanceof Error && event.reason.name === 'Canceled' && event.reason.message === 'Canceled') {
+        event.preventDefault();
+        return;
+      }
+
       console.error("Unhandled promise rejection:", event.reason);
       setErrorState({
         hasError: true,

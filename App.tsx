@@ -11,10 +11,11 @@ import { AccountModal } from './components/AccountModal';
 import { FileEditorModal } from './components/FileEditorModal';
 import { ThemeProvider } from './components/ThemeProvider';
 import { s3Service } from './services/s3Service';
+import { resolveS3Address } from './services/s3Address';
 import { versionService } from './services/versionService';
 import { UploadConflictModal } from './components/UploadConflictModal';
 import { activityService } from './services/activityService';
-import { S3Account, S3Object, ViewMode, UploadProgress, FavouriteItem, BucketAnalytics } from './types';
+import { S3Account, S3Object, ViewMode, UploadProgress, FavouriteItem, BucketAnalytics, AwsProfileBuckets } from './types';
 import { LinkExpiryModal } from './components/LinkExpiryModal';
 import { SyncManager } from './components/SyncManager';
 import { ActivityLog } from './components/ActivityLog';
@@ -40,6 +41,9 @@ const App: React.FC = () => {
   // --- State ---
   const [accounts, setAccounts] = useState<S3Account[]>([]);
   const [activeAccount, setActiveAccount] = useState<S3Account | null>(null);
+  const [awsProfiles, setAwsProfiles] = useState<string[]>([]);
+  const [activeAwsProfile, setActiveAwsProfile] = useState('');
+  const [isLoadingAwsProfile, setIsLoadingAwsProfile] = useState(false);
 
   // activeBucket is derived from activeAccount.bucketName
   const activeBucket = activeAccount?.bucketName || null;
@@ -188,7 +192,47 @@ const App: React.FC = () => {
       }
     };
     loadAccounts();
+    invoke<string[]>('list_aws_profiles').then(setAwsProfiles).catch((error) => {
+      console.warn('Could not discover AWS profiles:', error);
+    });
   }, []);
+
+  const handleSelectAwsProfile = async (profile: string) => {
+    setActiveAwsProfile(profile);
+    const localAccounts = accounts.filter(account => !account.awsProfile);
+    if (!profile) {
+      setAccounts(localAccounts);
+      setActiveAccount(localAccounts[0] || null);
+      return;
+    }
+
+    setIsLoadingAwsProfile(true);
+    try {
+      const result = await invoke<AwsProfileBuckets>('list_aws_profile_buckets', { profile });
+      const profileAccounts: S3Account[] = result.buckets.map(bucket => ({
+        id: `aws-profile:${profile}:${bucket}`,
+        name: bucket,
+        provider: 'aws',
+        endpoint: '',
+        region: result.region,
+        bucketName: bucket,
+        accessKeyId: `aws-profile:${profile}`,
+        secretAccessKey: 'aws-profile-managed',
+        accessMode: 'read-write',
+        awsProfile: profile,
+      }));
+      setAccounts([...localAccounts, ...profileAccounts]);
+      setActiveAccount(profileAccounts[0] || null);
+      setCurrentPrefix('');
+      if (!profileAccounts.length) showToast(`No S3 buckets found for AWS profile “${profile}”`, 'success');
+    } catch (error: any) {
+      setAccounts(localAccounts);
+      setActiveAccount(localAccounts[0] || null);
+      showToast(typeof error === 'string' ? error : error?.message || `Failed to load AWS profile “${profile}”`, 'error');
+    } finally {
+      setIsLoadingAwsProfile(false);
+    }
+  };
 
   // Check for app updates
   useEffect(() => {
@@ -653,6 +697,26 @@ const App: React.FC = () => {
     setCurrentPrefix(path);
     setShowSync(false); // Switch to browser if navigating
     setShowActivity(false);
+  };
+
+  const handleNavigateAddress = (address: string) => {
+    const result = resolveS3Address<S3Account>(address, accounts);
+    if (result.ok === false) {
+      showToast(
+        result.reason === 'invalid-uri'
+          ? 'Enter an S3 URI such as s3://bucket/folder/'
+          : 'No saved connection matches that bucket.',
+        'error',
+      );
+      return false;
+    }
+
+    setActiveAccount(result.account);
+    setCurrentPrefix(result.prefix);
+    setShowSync(false);
+    setShowActivity(false);
+    setShowAnalytics(false);
+    return true;
   };
 
   const handleNavigateUp = () => {
@@ -1837,6 +1901,10 @@ const App: React.FC = () => {
           updateAvailable={updateAvailable}
           isInstallingUpdate={isInstalling}
           onInstallUpdate={handleInstallUpdate}
+          awsProfiles={awsProfiles}
+          activeAwsProfile={activeAwsProfile}
+          isLoadingAwsProfile={isLoadingAwsProfile}
+          onSelectAwsProfile={handleSelectAwsProfile}
         />
 
         {/* Main Content Area */}
@@ -1893,6 +1961,7 @@ const App: React.FC = () => {
               activeAccount={activeAccount}
               clipboard={clipboard ? { hasItems: clipboard.objects.length > 0, isCut: clipboard.mode === 'move', itemKeys: clipboard.objects.map(o => o.key) } : null}
               onNavigate={setCurrentPrefix}
+              onNavigateAddress={handleNavigateAddress}
               onNavigateUp={handleNavigateUp}
               onToggleView={setViewMode}
               onUpload={handleUpload}
